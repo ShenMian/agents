@@ -1,0 +1,203 @@
+# Verified Patterns
+
+The code patterns below are drawn from or organized according to the upstream guide, the verified `src/solutions/` of `creusot-rs/tutorial`, and `examples/` from the `creusot` repository at `v0.16.0`, with APIs checked against the `v0.16.0` guide and source; the specification vocabulary in Section 5 is a consolidated summary, not the proof record of any single function. **After migrating to your project, architecture, or version, still rerun `cargo creusot`**; proofs may change with the version, solver, preconditions, or surrounding code.
+
+## 1. Loops: Bounds + State Equality
+
+### 1.1 Summing with a while Loop (Overflow Prevention)
+
+```rust
+use creusot_std::prelude::*;
+
+#[requires(n@ * (n@ + 1) / 2 <= u32::MAX@)]
+#[ensures(result@ == n@ * (n@ + 1) / 2)]
+pub fn sum_first_n(n: u32) -> u32 {
+    let mut sum = 0;
+    let mut i = 0;
+    #[invariant(sum@ == i@ * (i@ + 1) / 2)]
+    #[invariant(i@ <= n@)]
+    while i < n {
+        i += 1;
+        sum += i;
+    }
+    sum
+}
+```
+
+- The precondition uses an **exact** triangular-number upper bound, which both guarantees that the final result does not overflow and gives the proof a sufficiently strong assumption. The tutorial's weaker `n@ < 1000` also verifies, but excludes inputs that could otherwise be supported.
+- `i@ <= n@`: on entry `0 <= n`; in the loop body `i < n` gives `i + 1 <= n`, so `i += 1` does not overflow; on exit `!(i < n)` together with `i <= n` gives `i == n`.
+- Equality invariant: it ties `sum` to `i`; the triangular-number upper bound from the precondition guarantees that `sum += i` does not overflow, and on exit the invariant directly becomes the `ensures`.
+- If the requirement is "return the wrapped result for every `u64`", you cannot keep the plain `+` used here; change the update to an explicit `wrapping_add` and state the relation modulo `2^64` in the invariant and postcondition (see [Proof Debugging §3.5](proof-debugging.md#35-overflow-out-of-bounds-access-and-division-by-zero)). That requires a different proof; you cannot just weaken the `ensures`.
+
+### 1.2 for Loops and produced
+
+```rust
+#[requires(n@ * (n@ + 1) / 2 <= u64::MAX@)]
+#[ensures(result@ == n@ * (n@ + 1) / 2)]
+pub fn sum_up_to(n: u64) -> u64 {
+    let mut sum = 0;
+    #[invariant(sum@ * 2 == produced.len() * (produced.len() + 1))]
+    for i in 1..=n {
+        sum += i;
+    }
+    sum
+}
+```
+
+- The invariant cannot refer to `i` (it belongs to the loop body); use `produced.len()` for the number of completed iterations.
+- The guide notes that `sum@ == produced.len() * (produced.len() + 1) / 2` may stall the solver because of the division; rewriting it as a multiplication equality makes it go through.
+
+### 1.3 Iterating Over a Mutable Slice and Overwriting Every Element
+
+```rust
+#[ensures((^v)@.len() == v@.len())]
+#[ensures(forall<i> 0 <= i && i < v@.len() ==> (^v)@[i]@ == 0)]
+pub fn all_zero(v: &mut [u32]) {
+    #[invariant(forall<i> 0 <= i && i < produced.len() ==> (^produced[i])@ == 0)]
+    for x in v.iter_mut() {
+        *x = 0;
+    }
+}
+```
+
+- For `v.iter_mut()`, `produced` holds each yielded `&mut u32`; `^produced[i]` is the **final** value of the `i`th element. At loop exit all elements have been yielded and set to zero.
+- Length invariance is guaranteed by the iterator not modifying the length and is stated in `ensures`; if you have an ordinary loop that iterates by index, you usually just write `forall<i> 0 <= i && i < v@.len() ...` combined with the index bounds in the invariant.
+
+## 2. Generic Slice Sorting: snapshot + Prefix Invariant
+
+The full `gnome_sort` below comes from the verified solution to the tutorial's `ex1_gnome_sort`; it supports slices of any kind of `T: Ord + DeepModel` (not just integers).
+
+```rust
+use creusot_std::prelude::*;
+
+#[logic(open)]
+pub fn sorted_range<T: OrdLogic>(s: Seq<T>, l: Int, u: Int) -> bool {
+    pearlite! {
+        forall<i, j> l <= i && i < j && j < u ==> s[i] <= s[j]
+    }
+}
+
+#[logic(open)]
+pub fn sorted<T: OrdLogic>(s: Seq<T>) -> bool {
+    sorted_range(s, 0, s.len())
+}
+
+#[ensures(sorted((^v).deep_model()))]
+#[ensures((^v)@.permutation_of(v@))]
+pub fn gnome_sort<T: Ord + DeepModel>(v: &mut [T])
+where
+    T::DeepModelTy: OrdLogic,
+{
+    let old_v = snapshot! { v };
+    let mut i = 0;
+    #[invariant(sorted_range(v.deep_model(), 0, i@))]
+    #[invariant(v@.permutation_of(old_v@))]
+    while i < v.len() {
+        if i == 0 || v[i - 1] <= v[i] {
+            i += 1;
+        } else {
+            v.swap(i - 1, i);
+            i -= 1;
+        }
+    }
+}
+```
+
+Key points:
+
+- **Two independent postconditions**: sortedness and "is a permutation of the initial slice". The latter uses `Seq::permutation_of`, avoiding a hand-written, complicated multiset specification.
+- **Old state**: `snapshot! { v }` freezes the initial slice before the loop; `old_v@` is the initial sequence and `v@` is the current sequence. The frame invariant `v@.permutation_of(old_v@)` says that the swap operation preserves the permutation relation.
+- **Prefix invariant**: `sorted_range(v.deep_model(), 0, i@)` only requires the first `i` elements to be sorted. When `i == 0` the range is empty, so it holds automatically; each round either extends the sorted prefix or swaps the larger element to the right and decrements `i`, preserving the invariant in both branches; at exit `i == v.len()`, so the prefix is the whole slice.
+- **Generic comparison**: `T: Ord + DeepModel` and `T::DeepModelTy: OrdLogic`; the specification uses `deep_model()` to obtain `Seq<T::DeepModelTy>`; marking `sorted`/`sorted_range` with `#[logic(open)]` lets other modules expand the predicates too.
+- This version proves partial correctness of the functional specification; the guide leaves termination of `gnome_sort` as an advanced exercise. To prove termination, you need to find a decreasing measure for the outer loop (not `i`, since `i` moves back and forth) and add `#[check(terminates)]` and `#[variant]`.
+
+## 3. Type Invariants: Construction and Usage Boundaries
+
+```rust
+use creusot_std::prelude::*;
+
+pub struct SumTo10(i32, i32);
+
+impl Invariant for SumTo10 {
+    #[logic]
+    fn invariant(self) -> bool {
+        pearlite! { self.0@ + self.1@ == 10 }
+    }
+}
+
+impl SumTo10 {
+    #[requires(x@ + y@ == 10)]
+    // Implicit postcondition: inv(result)
+    pub fn new(x: i32, y: i32) -> Self {
+        SumTo10(x, y)
+    }
+
+    // Implicit precondition: inv(self)
+    #[ensures(result@ == 10)]
+    pub fn sum(self) -> i32 {
+        self.0 + self.1
+    }
+}
+```
+
+- `new` must prove that the value it returns satisfies the invariant, hence the `x@ + y@ == 10` precondition; if a caller cannot obtain it, the caller must prove it at the call site.
+- `sum` automatically receives `inv(self)` as a precondition, so the function body can directly derive `self.0@ + self.1@ == 10`, and then use `ensures` to state externally that the result is 10.
+- For a mutable borrow of a type with a type invariant, the function may temporarily break the invariant within limits, but must restore it before the borrow's lifetime ends or the value is observed by another function; see [Language and Contracts §8](language-and-contracts.md#8-type-invariants).
+
+## 4. Ghost Code and Raw Pointer Permissions
+
+### 4.1 Ghost Variables
+
+```rust
+let mut g = ghost!(50);
+ghost! {
+    *g *= 2;
+};
+proof_assert!(g@ == 100);
+```
+
+- `g` is `Ghost<i32>`, zero-sized at runtime; modifications inside `ghost!` are only used for the proof; `g@` yields its logical value.
+- A `ghost!` block cannot call non-ghost functions (for example, `Vec::push` allocates memory and cannot be called). When you need mutable proof data, use `Ghost<Seq<_>>`/`Ghost<FMap<_, _>>`/`Ghost<FSet<_>>`: `Seq::new()` etc. return `Ghost`, and inside `ghost!` you call ghost methods such as `push_back` through auto-deref (some guide/tutorial pages write `push_ghost` etc.; see [Language and Contracts §7](language-and-contracts.md#7-snapshot-and-ghost)); write `Int` literals as `42int`.
+
+### 4.2 Raw Pointer Writes
+
+```rust
+use creusot_std::{ghost::perm::Perm, prelude::*};
+
+#[requires(ptr == *(*perm).ward())]
+#[ensures(x == (^perm).val())]
+#[ensures((*perm).ward() == (^perm).ward())]
+pub unsafe fn write_ptr<T>(ptr: *const T, x: T, perm: Ghost<&mut Perm<*const T>>) {
+    // SAFETY: the Perm permission guarantees that the pointer is valid and writable; Creusot verifies the usage condition
+    let r = unsafe { Perm::as_mut(ptr as *mut T, perm) };
+    *r = x;
+}
+```
+
+- `Perm<*const T>` is a ghost permission: `.ward()` returns a reference to the pointer it guards (`&*const T`, so `*(*perm).ward()` is the `*const T`), and `.val()` is the currently pointed-to value. The precondition ties the raw pointer `ptr` to the permission's `ward`; after obtaining a permission-guarded `&mut T` via `Perm::as_mut(ptr as *mut T, perm)`, write `*r` as usual.
+- The postconditions state both that the value in the final permission equals the written `x` and that the permission's pointer (`ward`) is unchanged.
+- Complex data structures (e.g. a doubly linked list with `first`/`last`) store the permission sequence in a struct field of type `Ghost<Seq<Perm<*const Link<T>>>>`, use `Invariant` to relate the pointer chain to the permission sequence, and use `View` to map it to `Seq<T>` for the functional specification; for the full steps see the guide's [Linked list](https://guide.creusot.rs/tutorial/linked_list.html) and the tutorial's `ex2_linked_list`.
+
+## 5. Specification Vocabulary
+
+| Property to express | Specification form (adapt to context) | Notes |
+| --- | --- | --- |
+| Mutable borrow leaves the contents unchanged | `#[ensures((^v)@ == v@)]` | For `v: &mut [T]`; `v@` is the content on entry |
+| Length unchanged | `#[ensures((^v)@.len() == v@.len())]` | Commonly used for slices/Vec |
+| Final content is sorted | `#[ensures(sorted((^v)@))]` (concrete type) or `sorted((^v).deep_model())` (generic) | Sorting predicates are usually `#[logic(open)]` |
+| Final content is a permutation of the initial content | `#[ensures((^v)@.permutation_of(v@))]` | Preserves the multiset; commonly used for swaps/sorting |
+| All elements satisfy some property | `#[ensures(forall<i> 0 <= i && i < (^v)@.len() ==> (^v)@[i]@ == 0)]` | Quantifier plus range guard |
+| Prefix/suffix unchanged | `forall<i> 0 <= i && i < k@ ==> (^v)@[i] == v@[i]` | Combine with the boundary condition `k <= len` |
+| Some position/element exists | `exists<i> 0 <= i && i < s.len() && s[i] == x` | Do not write the existential quantifier as an outer universal |
+| Relation between old and final values | `let old = snapshot! { v };` then use `old@` and `(^v)@` in `ensures`/`invariant` | The snapshot must be taken before mutation |
+| Return value of success/failure branches | `match result { Ok(x) => ..., Err(e) => ... }` | Cover all branches; see the official `examples/binary_search.rs` |
+| Each yielded element satisfies a property | `forall<i> 0 <= i && i < produced.len() ==> P(produced[i])` | For `for` loop invariants |
+| Final value of each yielded element | `forall<i> 0 <= i && i < produced.len() ==> P(^produced[i])` | When the iterator yields mutable references |
+
+## 6. More Upstream Examples
+
+- `examples/binary_search.rs` (v0.16.0): full branch specifications for `Result<usize, usize>` + loop invariants, demonstrating how to prove both "returns the correct index when found" and "returns the correct insertion point when not found".
+- `examples/insertion_sort.rs`: nested `for`/`while` loops, `produced`, prefix sortedness, permutation preservation.
+- `examples/all_zero.rs`: iterator invariants for `Vec<u32>` and `produced`.
+- `guide/src/tutorial/linked_list.md` and tutorial `src/solutions/ex2_linked_list.rs`: combining `Perm`, `Ghost`, `Invariant`, and `View` to verify a linked list with raw pointers.
+- Tutorial `src/solutions/ex0_examples.rs`: short verified examples of `swap`/`next_u32`/`all_zero`/`shuffle`/type invariants/`PCell`/`Perm`.
