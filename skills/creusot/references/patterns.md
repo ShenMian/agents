@@ -1,6 +1,6 @@
 # Verified Patterns
 
-The code patterns below are drawn from or organized according to the upstream guide, the verified `src/solutions/` of `creusot-rs/tutorial`, and `examples/` from the `creusot` repository at `v0.16.0`, with APIs checked against the `v0.16.0` guide and source; the specification vocabulary in Section 5 is a consolidated summary, not the proof record of any single function. **After migrating to your project, architecture, or version, still rerun `cargo creusot`**; proofs may change with the version, solver, preconditions, or surrounding code.
+The code patterns below are drawn from or organized according to the upstream guide, the verified `src/solutions/` of `creusot-rs/tutorial`, and `examples/` from the `creusot` repository at `v0.16.0`, with APIs checked against the `v0.16.0` guide and source; Section 6 adds practical `no_std`/external-trait/parser integration patterns from project verification experience; the specification vocabulary in Section 5 is a consolidated summary, not the proof record of any single function. **After migrating to your project, architecture, or version, still rerun `cargo creusot`**; proofs may change with the version, solver, preconditions, or surrounding code.
 
 ## 1. Loops: Bounds + State Equality
 
@@ -194,7 +194,128 @@ pub unsafe fn write_ptr<T>(ptr: *const T, x: T, perm: Ghost<&mut Perm<*const T>>
 | Each yielded element satisfies a property | `forall<i> 0 <= i && i < produced.len() ==> P(produced[i])` | For `for` loop invariants |
 | Final value of each yielded element | `forall<i> 0 <= i && i < produced.len() ==> P(^produced[i])` | When the iterator yields mutable references |
 
-## 6. More Upstream Examples
+## 6. Integration Patterns for `no_std` / External Traits / Parsers
+
+### 6.1 Factor Multi-Branch Parsers into Helpers
+
+When one function validates a header and decodes several layouts, split validation/dispatch from decoding helpers. Keep a shared logical postcondition predicate so the public behavior is stated in one place, and put explicit preconditions on each helper:
+
+```rust
+#[logic(open(crate))]
+pub(crate) fn packet_spec(buffer: Seq<u8>, outcome: Result<Packet, Error>) -> bool {
+    pearlite! { /* every successful/error-field relation */ }
+}
+
+#[ensures(packet_spec(buffer@, result))]
+pub fn parse(buffer: &[u8]) -> Result<Packet, Error> {
+    let header = Header::from(*buffer.first().ok_or(Error::InvalidData)?);
+    if header.is_empty() { return Err(Error::InvalidData); }
+    let len = header.packet_len();
+    if buffer.len() < len || len == 1 { return Err(Error::InvalidData); }
+    if header.is_high_resolution() {
+        Ok(Self::parse_high_resolution(buffer, header))
+    } else {
+        Ok(Self::parse_standard(buffer, header))
+    }
+}
+
+#[requires(buffer@.len() >= header_packet_len(header))]
+#[requires(header_raw(header) == buffer@[0])]
+#[requires(!header_is_empty(header))]
+#[requires(header_is_high_resolution(header))]
+#[ensures(packet_spec(buffer@, Ok(result)))]
+fn parse_high_resolution(buffer: &[u8], header: Header) -> Self {
+    // fixed-offset decode; proof_assert decoded formulas here
+}
+```
+
+Practical rules from this pattern:
+
+- The helper preconditions must include boundary/equality facts needed to reconstruct the result's `Invariant` (for example `!header_is_empty(header)`), not just the caller's earlier branch assumptions.
+- Do not slice `buffer` before calling helpers if the public postcondition uses the original `buffer@`; extra bytes are ignored by fixed/limited indices, and this avoids slicing-view bridge obligations.
+- Add `proof_assert!` for each derived slice index and decoded field; these facts also localize failures.
+- If a conversion `From<u8> for Header` builds a value used by the spec, give it `#[ensures(header_raw(result) == byte)]`.
+
+### 6.2 Private Fields via Logic Accessors
+
+Do not mention private fields directly in `pub fn` contracts; Creusot may emit invalid `value.ERROR_UNBOUND_field` Coma names. Add opaque-by-default accessors in the defining module:
+
+```rust
+#[logic]
+pub(crate) fn packet_temperature(p: Packet) -> i16 {
+    p.temperature
+}
+```
+
+Use `#[logic(open(crate))]` for internal predicates whose bodies must be unfoldable across crate modules, and remember that `#[logic]` items disappear in ordinary builds — do not `use` them from normal code.
+
+### 6.3 External Hardware Traits and Contractless Adapters
+
+Declare opaque dependency trait methods with `extern_spec!` so calls do not become `requires(false)`; then wrap common contractless adapters such as `Result::map_err` in a small verified helper:
+
+```rust
+extern_spec! {
+    mod embedded_hal {
+        mod spi {
+            trait SpiBus<Word: Copy + 'static> {
+                fn read(&mut self, words: &mut [Word]) -> Result<(), Self::Error>;
+                fn write(&mut self, words: &[Word]) -> Result<(), Self::Error>;
+                fn flush(&mut self) -> Result<(), Self::Error>;
+            }
+        }
+        mod digital {
+            trait OutputPin {
+                fn set_low(&mut self) -> Result<(), Self::Error>;
+                fn set_high(&mut self) -> Result<(), Self::Error>;
+            }
+        }
+        mod delay {
+            trait DelayNs {
+                fn delay_ns(&mut self, ns: u32);
+                fn delay_us(&mut self, us: u32);
+                fn delay_ms(&mut self, ms: u32);
+            }
+        }
+    }
+}
+
+fn spi_result<T, E>(output: Result<T, E>) -> Result<T, Error> {
+    match output {
+        Ok(value) => Ok(value),
+        Err(_) => Err(Error::Spi),
+    }
+}
+```
+
+These specs establish only panic-free opaque calls, not device behavior/timing; report them as external assumptions. If an external `&mut self` call may modify unrelated fields, add frame `ensures` on intermediate helpers (e.g. bank selection preservation) instead of assuming preservation.
+
+### 6.4 Bit-Level Operations and Constants
+
+For byte masks and fields, define explicit logic predicates and use `#[bitwise_proof]` locally:
+
+```rust
+#[logic(open(crate))]
+pub(crate) fn bit_is_set(value: u8, bit: Int) -> bool {
+    pearlite! { 0 <= bit && bit < 8 && value.nth_bit(bit) }
+}
+
+#[bitwise_proof]
+#[requires(offset@ < 8)]
+#[ensures(forall<i: u8> i@ < 8 ==>
+    (bit_is_set(result, i@) == (i@ < length@ && bit_is_set(value, i@ + offset@))))]
+fn extract(value: u8, offset: u8, length: u8) -> u8 { /* ... */ }
+```
+
+- Mark spec-referenced constants with `#[constant(eval)]` (including inside nested `fields` modules where the attribute must be imported).
+- Use `#[bitwise_proof]` on focused bit-manipulating functions; add `NthBitLogic` as needed. Avoid applying it blindly to large parsers, where it can make mixed array/slice/arithmetic proofs harder.
+
+### 6.5 Third-Party Macro Code and Manual Trait Impls
+
+- Put macro-generated implementation code (for example all `bitflags!` types) in a dedicated trusted module re-exported by the parent; never place handwritten business logic there.
+- Under `cfg(creusot)`, standard `PartialEq`/`Eq` derives require `DeepModel`; use Creusot derive macros for your own types and avoid glob-importing `creusot_std::prelude::*` where third-party macros expand.
+- `Debug` and `Hash` standard derives usually fail due contractless core formatting/hashing methods; manual `#[trusted]` impls are acceptable only as a documented out-of-scope boundary. Floating-point conversion methods (`IntToFloat` unsupported) likewise belong in a reported trusted boundary.
+
+## 7. More Upstream Examples
 
 - `examples/binary_search.rs` (v0.16.0): full branch specifications for `Result<usize, usize>` + loop invariants, demonstrating how to prove both "returns the correct index when found" and "returns the correct insertion point when not found".
 - `examples/insertion_sort.rs`: nested `for`/`while` loops, `produced`, prefix sortedness, permutation preservation.

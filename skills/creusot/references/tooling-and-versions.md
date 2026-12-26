@@ -14,6 +14,7 @@ This file collects installation, CLI, erasure checks, and known limitations from
 - [8. Known Limitations](#8-known-limitations)
 - [9. Upgrading and Troubleshooting](#9-upgrading-and-troubleshooting)
 - [10. Reference Sources](#10-reference-sources)
+- [11. Rust Ecosystem Integration Pitfalls](#11-rust-ecosystem-integration-pitfalls)
 
 ## 1. Determining Versions and Differences
 
@@ -63,6 +64,25 @@ Installation paths documented by the official guide:
 
 - **Manual installation**: the core is installing `cargo-creusot`, `creusot-rustc`, the prelude package, `why3find.json`, and `creusot_why3.conf`, and preparing `why3`, `why3find`, and provers. The data directory is determined by `CREUSOT_DATA_HOME` or the platform default directory. Unless the user explicitly asks, do not have the agent autonomously perform this reinstall procedure; check the existing `cargo creusot version` first.
 
+Practical Linux/headless installation notes (when installation is requested or approved):
+
+- `opam` needs `unzip`, `rsync`, `autoconf`, `pkg-config`, a C toolchain, and usually `libgmp-dev`; minimal containers/Arch may lack `unzip`/`rsync` and fail during `opam init` or fetching a local `creusot-deps.opam`.
+- Use non-interactive setup and skip the GUI `why3-ide` package (it pulls GTK/cairo dependencies) on CI:
+  ```sh
+  export PATH="$HOME/.local/bin:$PATH"
+  opam init --bare --disable-sandboxing --yes
+  opam --cli=2.1 var --global in-creusot-ci=true
+  ```
+  `in-creusot-ci=true` is the upstream Creusot CI switch for omitting `why3-ide`.
+- If the pinned Why3 repository on Inria GitLab is unavailable/temporarily busy, the pinned commit may exist on a mirror. Only as an installation workaround, replace the URL in the **local clone's** `creusot-deps.opam` while keeping the exact pinned commit hash, then re-run `./INSTALL`; do not change the commit/version. Example fallback used in CI:
+  ```sh
+  if ! git ls-remote https://gitlab.inria.fr/why3/why3.git >/dev/null 2>&1; then
+    sed -i 's#https://gitlab.inria.fr/why3/why3.git#https://github.com/AdaCore/why3.git#g' creusot-deps.opam
+  fi
+  ```
+- `cargo creusot version` may print a `bad CVC5 version` warning because of cvc5's multi-line version banner; it is a detection warning, not necessarily a broken prover.
+- A CI job for Creusot should be separate from ordinary build/test jobs, run on Linux, cache `~/.opam`, `~/.local/share/creusot`, `~/.cargo/registry`, `~/.cargo/git`, `~/.cargo/bin`, and `target`, and end with a full `cargo creusot` (after adding `~/.local/bin` and `~/.cargo/bin` to `PATH`).
+
 Platform notes:
 
 - The official installation documentation only gives procedures for Linux, macOS, and Nix; it **does not list native Windows as a supported path**. On Windows, check `cargo creusot version` first; if unavailable, recommend WSL/Linux containers/a remote Linux environment, and clearly tell the user that proofs cannot run on the current machine.
@@ -80,6 +100,21 @@ cargo creusot init --main         # same as above, for a binary
 - `new` generates at least `Cargo.toml`, `why3find.json`, and `src/lib.rs`; `src/lib.rs` comes with an `add_one` example that has a contract.
 - `init` in a project that already has a `Cargo.toml` adds/updates the **`creusot-std` dependency matching the current Creusot version** and adds `why3find.json`. The dev version also generates a `.cargo/config.toml` patch pointing at local `creusot-std` (the exact form changes between versions; use the actual `init` output and `--help` as the source of truth).
 - Do not fill in the `creusot-std` version by hand arbitrarily; letting `cargo creusot init` align it is most reliable. When the installed version is dev, changing the Creusot installation path may require rerunning `cargo creusot init` or correcting the patch path.
+- For `no_std` / embedded / non-Linux projects, disable default features on `creusot-std`:
+  ```toml
+  creusot-std = { version = "0.16.0", default-features = false }
+  ```
+  The crate keeps building with contracts erased when Creusot is not installed; do not enable `std` unconditionally.
+- Track `why3find.json` (project proof configuration), and ignore generated `verif/`, `.why3find/`, and proof artifact directories (`why3find.proofs`, `_creusot_erasure` as appropriate). CI cache keys can include `why3find.json`.
+- When using `#[cfg(creusot)]`, declare the custom cfg to avoid `unexpected_cfgs` warnings:
+  ```toml
+  [lints.rust]
+  unexpected_cfgs = { level = "warn", check-cfg = ['cfg(creusot)'] }
+  ```
+  Generated `DeepModel` model types or trusted/dead items can trip `missing_docs`/`dead_code`; a common scoped allowance is:
+  ```rust
+  #![cfg_attr(creusot, allow(missing_docs, dead_code))]
+  ```
 
 ## 4. Command Cheat Sheet
 
@@ -132,8 +167,14 @@ cargo creusot
 ```
 
 - Before running only `--only=prove`, confirm Coma is fresh: after modifying Rust files, run full `cargo creusot` or `--only=coma` first.
+- Before trusting a selective `--only=prove <PATTERN>` run, confirm the pattern actually matched files:
+  ```sh
+  cargo creusot --only=prove --dry-run-why3find <PATTERN>
+  ```
+  Patterns can be deceptive: in one real run `config` matched zero files and reported `No problems found.` with success, while `config::*` matched the module files. Never treat an empty run as verification.
+- `.why3find/` is a generated proof cache used by why3find; deleting it forces fresh proof search. It is normal for a clean CI run to take longer than a cached local run.
 - In the Why3 IDE opened by `-i`: the left goal tree shows proved/unproved; the right Task tab has hypotheses and goals, the source tab highlights goals in yellow and hypotheses in green; this is the fastest way to locate "which invariant is missing".
-- `why3find.json`: the guide recommends **not modifying the configuration first**; if you really need to experiment, adjustable fields are `fast`, `time` (prover timeout in seconds), `depth` (search depth pruning), and `tactics` (parameterless Why3 transformations such as `compute_in_goal`, `inline_goal`; do not write tactics that require parameters). Prefer improving proofs by adding assertions/lemmas on the Rust side.
+- `why3find.json`: the guide recommends **not modifying the configuration first**; if you really need to experiment, adjustable fields are `fast`, `time` (prover timeout in seconds), `depth` (search depth pruning), and `tactics` (parameterless Why3 transformations such as `compute_in_goal`, `inline_goal`; do not write tactics that require parameters). Prefer improving proofs by adding assertions/lemmas or splitting functions on the Rust side. In particular, a huge function with a huge conjunctive postcondition can make `split_vc` preprocessing explode; lowering `time` or raising timeouts does not fix that, factoring helper functions with narrower contracts does.
 - `--replay` only reuses existing `proof.json` and does not prove new obligations; if proofs fail after changes, do not use `--replay` to mask "stale Coma / proofs not updated".
 
 ## 6. Editor Configuration
@@ -199,6 +240,9 @@ Known limitations from the guide's `v0.16.0` (the dev version has removed the `v
 - **`vec!` limitation in `v0.16.0`**: the standard library's magical `vec!` initialization is not supported by this version; use `creusot_std::vec!` (or the same-named substitute obtained via `use creusot_std::prelude::*`). Its behavior is equivalent but may be slightly less efficient (initializing on the stack first, then moving to the heap). The dev guide no longer lists this limitation.
 - **Default partial correctness**: ordinary functions do not require termination; when termination is needed use `#[check(terminates)]`, and mutual recursion/recursive traits/recursive associated types, etc., are currently unsupported (see the guide's Termination).
 - **Verification scope**: only libraries/binaries; tests, examples, and benches are out of proof scope. The Creusot project introduction also notes that it is currently better suited to data structures and algorithm implementations, and less suited to systems that interact heavily with the outside world.
+- **`dyn Trait` is largely unsupported**: Creusot 0.16 only allows `dyn` for a small whitelist (`Any`, `Error`, `Debug`, `Display`, `Write`). Business trait objects must be rewritten as generics (`R: Trait + ?Sized`) or kept behind a trusted boundary.
+- **Float conversions are unsupported**: `IntToFloat` casts such as `i16 as f32` fail translation; isolate/trust the floating-point conversion layer and still verify the integer/bit decoding feeding it.
+- **External crates/methods without specs**: a call to an external function with no contract is not automatically assumed safe; Creusot treats it as having an impossible precondition (`requires(false)` / contractless warning). Provide `extern_spec!` declarations or wrap the call in a verified helper/trusted boundary.
 
 ## 9. Upgrading and Troubleshooting
 
@@ -218,3 +262,67 @@ Known limitations from the guide's `v0.16.0` (the dev version has removed the `v
 - `creusot_std` API documentation: <https://doc.creusot.rs/creusot_std/>.
 - Official tutorial and verified solutions: <https://github.com/creusot-rs/tutorial> (`src/solutions/`).
 - Why3 IDE documentation: <https://www.why3.org/doc/starting.html>.
+
+## 11. Rust Ecosystem Integration Pitfalls
+
+Experiences from verifying a `no_std` embedded-hal driver with bitflags, custom derives, and external traits:
+
+### `dyn Trait` and public API compatibility
+
+- Creusot rejects most `dyn Trait` types. A source-compatible workaround is to generalize public methods from `&dyn Trait` to:
+  ```rust
+  pub fn read_register<R: Register + ?Sized>(&mut self, reg: &R) -> Result<u8, Error>
+  ```
+  Existing `&dyn Trait` callers still compile, but the function item signature changes; call this out explicitly in the report.
+
+### Derives, `DeepModel`, `Debug`, and `Hash`
+
+- Under `cfg(creusot)`, core `PartialEq` specifications require `DeepModel`. Types deriving `PartialEq`/`Eq` need `#[derive(DeepModel)]` (or manual impls), otherwise proofs fail with `T: DeepModel is not satisfied`.
+- Prefer the Creusot derive macros for `Clone`, `Default`, `PartialEq`/`Eq`, `PartialOrd`/`Ord` on your own types to avoid `__refines` proof failures, e.g. import from `creusot_std::std::{clone::Clone, cmp::{Eq, PartialEq}, default::Default}`.
+- Do **not** blindly glob-import `creusot_std::prelude::*` in modules that also expand third-party macros or rely on standard derives: the Creusot derive macros shadow built-ins and can break macro-generated structs (especially `bitflags!`). Use selective imports of macros/logic items, or isolate generated code.
+- Built-in `#[derive(Debug)]` / `#[derive(Hash)]` generate calls to contractless core formatting/hashing methods in Creusot mode. For non-essential formatting/hash traits, manual implementations marked `#[trusted]` (listed in the trust boundary) are usually cleaner than weakening business proofs.
+- `DeepModel` derive can generate public helper types with no docs; combine with `#![cfg_attr(creusot, allow(missing_docs, dead_code))]` rather than disabling `missing_docs` for normal builds.
+
+### Private fields and contracts of public functions
+
+- A `pub fn` contract that directly mentions a **private struct field** can be lowered to invalid Coma such as `packet.ERROR_UNBOUND_field` (syntax error). Expose private fields to specs through `#[logic]` accessors:
+  ```rust
+  #[logic]
+  pub(crate) fn packet_temperature_is_16_bit(p: FifoPacket) -> bool {
+      p.temperature_is_16_bit
+  }
+  ```
+  and use that accessor in `#[ensures]` / `#[invariant]` / `parse_spec` predicates.
+
+### Logic function visibility and erasure in ordinary builds
+
+- `#[logic]` items are deleted in ordinary (non-Creusot) builds. Do not write a normal `use crate::logic_helper;` outside spec/logic code; it fails when Creusot is not active. Use qualified paths inside specs/logic functions, or gate imports with `#[cfg(creusot)]`.
+- For internal `pub(crate)` logic helpers, prefer `#[logic(open(crate))]`; plain `#[logic(open)]` on a `pub(crate)` function that calls another crate-private helper can trigger `Cannot make ... transparent ... less-visible item`.
+- `#[constant(eval)]` is often needed on constants referenced in specs (e.g. bit masks, `BitRange` field constants); remember that a nested module (such as a `fields` module) needs its own import of the `constant` attribute.
+- `#[bitwise_proof]` plus explicit bit predicates (`nth_bit` / `bit_is_set` / low-mask logic) makes `u8` mask/extract/insert proofs much more tractable. Apply it locally; adding it to a large parsing function can make proofs harder.
+
+### Third-party macros and vendoring
+
+- Macros like `bitflags!` expand a large amount of implementation code into the user crate; Creusot will translate/prove it unless trusted. This can create hundreds of Coma files, trigger `mir_for_ctfe` ICEs on associated constants, fail `DeepModel`/`IteratorSpec` bounds, and hit contractless `Debug`/`Hash` calls.
+- When possible, keep third-party generated implementations in a dedicated `#[trusted] mod generated { ... }` re-exported from the parent, and never put your own business logic in that trusted module. Document the assumption.
+- If the macro cannot be contained this way, vendor the exact crate version with minimal `cfg(creusot)` patches and record the diff/upgrade cost; verify ordinary builds still use the same public API and behavior.
+
+### External traits and contractless `Result` adapters
+
+- Declare opaque hardware/dependency traits with `extern_spec!` to avoid `requires(false)` contractless calls, e.g.:
+  ```rust
+  extern_spec! {
+      mod embedded_hal {
+          mod spi {
+              trait SpiBus<Word: Copy + 'static> {
+                  fn read(&mut self, words: &mut [Word]) -> Result<(), Self::Error>;
+                  fn write(&mut self, words: &[Word]) -> Result<(), Self::Error>;
+                  fn flush(&mut self) -> Result<(), Self::Error>;
+              }
+          }
+      }
+  }
+  ```
+  These declarations only establish that calls are panic-free/opaque; they do **not** prove device behavior, timing, or register contents—report them as external assumptions.
+- Common methods such as `Result::map_err` may also be contractless in Creusot. For proofable driver control flow, replace them with small generic match helpers (e.g. `fn spi_result<T, E>(out: Result<T, E>) -> Result<T, Error>`) or give explicit extern specs.
+- When a verified helper reads a field that an external `&mut self` call could mutate, add explicit postconditions/frame contracts (e.g. `ensures((^self).bank == self.bank)`) rather than assuming the call preserved unrelated fields.

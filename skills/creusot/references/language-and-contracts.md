@@ -217,7 +217,9 @@ pub fn sorted<T: OrdLogic>(s: Seq<T>) -> bool {
 
 ### Attributes
 
-- **`open`**: By default a logic function is only "open" (body visible) within the module where it is defined; outside the module only its specification is visible. When using its return value in a specification across modules, write `#[logic(open)]` if you want the solver to unfold the body (visibility can also be controlled with `open(super)` and `open(crate)`). The body of an `open` function can only reference symbols visible at the corresponding location.
+- **`open`**: By default a logic function is only "open" (body visible) within the module where it is defined; outside the module only its specification is visible. When using its return value in a specification across modules, write `#[logic(open)]` if you want the solver to unfold the body (visibility can also be controlled with `open(super)` and `open(crate)`). The body of an `open` function can only reference symbols visible at the corresponding location; for internal `pub(crate)` helpers that call other crate-private helpers, use `#[logic(open(crate))]` to avoid "cannot make transparent ... less-visible item" errors.
+- **Normal-build erasure of logic items**: `#[logic]` functions are removed in ordinary non-Creusot builds. Never `use crate::some_logic_fn` from ordinary code/spec-free modules; refer to them by qualified path inside specs/logic functions or gate imports with `#[cfg(creusot)]`. `#[constant(eval)]` on constants referenced by specs (and importing the `constant` attribute inside nested modules) exposes their values; unit conversions such as `From<u8>` may also need `ensures` to expose raw-byte relations.
+- **Private fields in specs**: public function contracts cannot name private fields directly (Creusot can emit invalid `ERROR_UNBOUND_field` Coma). Define `#[logic]` accessor functions in the defining module and use those in specs/type invariants.
 - **`opaque` / `dead`**: `#[logic(opaque)]` makes a logic function completely non-unfoldable, even within the same module; it cannot then have specifications that depend on the body, and the body uses the special keyword `dead` to indicate no implementation. `#[opaque]` can also be used on type declarations to make them abstract types.
 - **`prophetic`**: By default logic functions cannot observe `^` (the prophecy of a mutable borrow's final value), or soundness could be broken. Mark them `#[logic(prophetic)]` when needed; such functions cannot be used in `snapshot!` and cannot be called by ordinary logic functions.
 - **`inline`**: `#[logic(inline)]` is an inlining hint to the solver, commonly used for short definitions such as type invariants; the guide's Linked List example uses it.
@@ -333,6 +335,13 @@ pub struct Point {
 ```
 
 (From the `DeepModel` documentation of `creusot-std`; if fields/visibility are complex, hand-write `DeepModel` per the documentation.)
+
+Practical `cfg(creusot)` notes:
+
+- Under Creusot mode, core `PartialEq` specifications require `DeepModel`; every type deriving `PartialEq`/`Eq` also needs `DeepModel` (or a manual impl), otherwise compilation/proofs fail with `T: DeepModel is not satisfied`.
+- Prefer Creusot's derive macros for your own `Clone`, `Default`, `PartialEq`/`Eq`, `PartialOrd`/`Ord` types (import from `creusot_std::std::{clone::Clone, cmp::{Eq, PartialEq}, default::Default}`) so specs are generated instead of producing `__refines` failures. Avoid glob-importing the full prelude in modules containing third-party macro-generated structs such as `bitflags!`, because it shadows standard derives and can break macro hygiene.
+- `Debug`/`Hash` standard derives call contractless core formatting/hashing methods and usually fail in Creusot mode. Manual `#[trusted]` impls are appropriate only as an explicit, reported boundary when formatting/hashing are not part of the correctness claim.
+- `DeepModel` derive may create public helper model types; combine with `#![cfg_attr(creusot, allow(missing_docs, dead_code))]` if the crate denies those lints.
 
 ### Logical Containers
 
@@ -451,7 +460,9 @@ impl SumTo10 {
 ```
 
 - **Function boundaries**: a parameter's `inv(arg)` is an extra precondition and the return value's `inv(result)` is an extra postcondition, so the caller must prove that inputs are well-formed, and the callee must prove that the return value is well-formed.
+- **Helper constructors**: when a private helper constructs a type with an invariant, its own preconditions must carry every fact needed to establish the invariant (e.g. header byte equality and non-empty/flag facts); callers' earlier branches are not visible inside the helper proof.
 - **Mutable borrows**: a function may temporarily break the invariant within certain limits, as long as it is restored before each value is observed by another function and at the end of the mutable borrow's lifetime. When creating a `&mut`, Creusot may prophetically assume `inv(^r)`, and at the end of the borrow's lifetime it requires proving `inv(*r)` (at which point `*r == ^r`), which makes reasoning about final values easier.
+- **Private fields**: type invariants may refer to private fields, but public function contracts should access them through `#[logic]` accessors to avoid invalid Coma names in public contracts.
 - **Structural invariants**: without an explicit `Invariant`, composite types automatically get a structural invariant: `true` for primitive types, `inv(*x) && inv(^x)` for `&mut Foo`, `inv(*x)` for `&Foo`/`Box<Foo>`, field-wise conjunction for tuples/structs, per-branch for enums, and for all elements for `Vec<Foo>`. The default invariant for raw pointers `*const Foo`/`*mut Foo` is `true`.
 - **Logic functions do not get type invariants**: `#[logic]` functions' pre/postconditions do not automatically get `inv` for parameters/return values. Therefore do not treat "the type is always well-formed" as a default assumption for logic functions; when needed, state the relevant properties explicitly in the logic function's preconditions, or first establish the facts through a program function with an `Invariant` bound.
 
@@ -473,6 +484,8 @@ That is, the implementation may only accept more inputs than the declaration all
 ## 10. Trust, Erasure, and Limitations
 
 - `#[trusted]` makes Creusot generate no verification conditions for that declaration and simply assume its contract holds; it also skips `#[erasure]` checks. `#[trusted]` can also be placed on `proof_assert!`, turning it into an axiomatic assumption. These all belong to the trusted computing base (TCB); use them as little as possible and document them.
+- For third-party macro-generated code (notably `bitflags!`), a dedicated `#[trusted] mod generated { ... }` re-exported by the parent can contain expansion noise and keep proof scope focused on your own logic. Never place business logic in that module; vendoring a dependency with minimal `cfg(creusot)` patches is another option, but record the diff and maintenance cost. Floating-point conversion helpers (`IntToFloat` unsupported by Creusot 0.16) and `dyn Trait` APIs may also require isolated trusted boundaries or source-compatible genericization (`R: Trait + ?Sized`).
+- External trait calls without specs are treated as having an impossible precondition (`requires(false)` contractless warning). Use `extern_spec!` to declare the dependency trait methods as opaque panic-free operations, and explicitly state in the report that this does not prove hardware/device behavior; common contractless adapters such as `Result::map_err` can be wrapped in small verified match helpers.
 - `#[erasure(f)]` is a bridge in the other direction: annotate a verified function `f2` with `#[erasure(f)]`, and Creusot erases `ghost!`, `snapshot!`, `Ghost`/`Snapshot` variables, `proof_assert!`, and contract attributes, replaces calls with the callees' erasure, and then compares under A-normal form whether the residual behavior of `f2` matches `f`. For detailed command-line usage, see [Tooling and Versions](tooling-and-versions.md#7-erasure-check).
 - Pointer-related erasure rules: `Perm::as_ref(ptr)` erases to `&*ptr`, `Perm::as_mut(ptr)` erases to `&mut *ptr`, `Perm::from_ref(r)` erases to `r as *const T`, and `Perm::from_mut(r)` erases to `r as *mut T`.
 - The default proof is partial correctness; `Vec` growth methods (`push`, `insert`, `extend`, etc.) may panic on capacity overflow, which current specifications do not rule out (zero-sized element `Vec` is a particularly easy blind spot to trigger); proofs target a specific architecture, and `usize::MAX` and `repr(Rust)` layout depend on the architecture. For the full list, see the guide's Known limitations and [Tooling and Versions](tooling-and-versions.md#8-known-limitations).

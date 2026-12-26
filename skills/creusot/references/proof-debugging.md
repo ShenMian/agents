@@ -53,6 +53,14 @@ Label text may differ slightly across versions, but the semantics are stable. In
 | Using `^x` in a `#[logic]` function reports an error | Ordinary logic functions cannot observe prophecy | Mark it `#[logic(prophetic)]`, but then it cannot be used with `snapshot!` or ordinary logic calls |
 | Loop attributes report `E0658` under plain `cargo build` | The function has only `#[invariant]` and no function-level contract for the macro to strip the loop attributes | Give the function a real `requires`/`ensures`, or at least `#[ensures(true)]` |
 | Cannot find `creusot_std` items or reports item missing | The `creusot-std` version does not match `cargo creusot` | Use `cargo creusot init` to align dependencies with the tool version; for the dev version, check `[patch.crates-io]` in `.cargo/config.toml` |
+| Coma syntax error / `ERROR_UNBOUND_field` | A `pub fn` contract accesses a private struct field | Add a `#[logic]` accessor for the private field and use the accessor in specs/invariants/predicates |
+| `Cannot make ... transparent ... as it would call a less-visible item` | `#[logic(open)]` on a `pub(crate)` helper calls another crate-private symbol | Use `#[logic(open(crate))]` for internal logic helpers |
+| `forbidden dyn type: dyn MyTrait` | Creusot only supports `dyn` for a small whitelist (`Any`, `Error`, `Debug`, `Display`, `Write`) | Generalize to `R: MyTrait + ?Sized` (keeps `&dyn` callers source-compatible; document the signature change) or keep it in an explicit trusted boundary |
+| `Unsupported pointer cast ... IntToFloat` | Creusot does not translate `i32 as f32` and similar casts | Isolate/trust the floating-point layer (`#[trusted]`) and still verify integer/bit decoding separately |
+| `T: DeepModel is not satisfied` / `__refines` failures on derived `PartialEq`/`Eq` | Under `cfg(creusot)`, core comparison traits require `DeepModel`; built-in derives lack matching specs | Derive `DeepModel`, and prefer Creusot derives from `creusot_std::std::{clone::Clone, cmp::{Eq, PartialEq}, default::Default}` for your own types |
+| `missing documentation` / `dead_code` errors in Creusot mode | `DeepModel` derive generates helper model types; trusted/manual impls can look unused | Scope allowances with `#![cfg_attr(creusot, allow(missing_docs, dead_code))]`; keep `missing_docs` enforced in normal builds |
+| `cannot find attribute constant` | `#[constant(eval)]` used in a nested module (for example `fields`) without importing it there | Import the macro/in attribute in each module that uses it; use `#[constant(eval)]` on spec-referenced constants so their values are known |
+| `contractless external function ... impossible precondition` / `precondition_*` with `false` axiom | External crate/trait method has no specification; Creusot gives it `requires(false)` | Add `extern_spec!` declarations for dependency traits (with honest external assumptions), or replace common adapters such as `Result::map_err` with small verified match helpers |
 
 ### 3.2 `requires` Failures at Call Sites
 
@@ -65,6 +73,8 @@ A callee precondition that looks "obviously true" is not derived from the caller
 - Callee contract too strong: for example, to make its own proof easier, the callee's precondition was written to accept only specific inputs. In this case, change the callee's contract/implementation instead of piling irrelevant conditions at each call site.
 
 Fix order: first add `proof_assert!(condition required by the callee)` before the call and check whether it is **provable but missed by the solver**; if the assertion itself cannot be proved, add the missing fact to the loop invariant or precondition; if the fact is false, inspect the code or renegotiate the specification.
+
+When a function is split into private helpers, every precondition needed to reconstruct type invariants or decode relationships must be on the helper itself, not left implicit in the caller's earlier branches. For example, a parsing helper that constructs a type with an `Invariant` needs both field-decoding facts and boundary facts such as `!header_is_empty(header)` and `header_raw(header) == buffer@[0]`. Likewise, if a `From<u8>` conversion is used to build a struct whose raw byte appears in a callee precondition or postcondition, give the conversion an `ensures` linking the result back to the input byte; otherwise callers cannot connect `header` to `buffer[0]`.
 
 ### 3.3 `loop invariant` Failures
 
@@ -86,7 +96,9 @@ Check in the following order:
 4. **Are helper predicates transparent?** If `ensures` uses a `#[logic] fn sorted(...)` from another module, the caller sees only its specification, not the function body; either annotate it with `#[logic(open)]`, or provide a lemma showing that the current facts imply the predicate. Within the same module, it is unfoldable by default.
 5. **Do all return paths satisfy it?** Check early `return`, `break`, `continue`, and `match` branches; a `break` in a loop changes the conditions that can be assumed at exit.
 6. **Are error return values specified clearly?** When returning `Option`/`Result`, use `match result { ... }` to constrain each branch separately; do not specify only the success branch.
-7. **Type invariants**: if the return value implements `Invariant`, Creusot automatically adds `inv(result)`. Ensure the constructed result satisfies it (add a proof before returning if necessary).
+7. **Type invariants**: if the return value implements `Invariant`, Creusot automatically adds `inv(result)`. Ensure the constructed result satisfies it (add a proof before returning if necessary). If a helper constructs the type, its preconditions (not only the public caller's branch checks) must provide enough facts to prove `inv(result)`.
+8. **Private fields in public specs**: if a spec needs a private field, add a `#[logic]` accessor rather than mentioning the field directly; Creusot may otherwise emit invalid Coma names such as `value.ERROR_UNBOUND_field`.
+9. **Derived traits**: if a postcondition mentions `==`/hash/debug on custom types, make sure `DeepModel`/Creusot-derived comparison specs are in place; built-in `Debug`/`Hash` typically cannot be verified because core formatting/hashing methods have no contracts. Manual `#[trusted]` implementations are an explicit trust boundary, not a proof of formatting behavior.
 
 ### 3.5 Overflow, Out-of-Bounds Access, and Division by Zero
 
@@ -105,19 +117,22 @@ These three are all explicit proof obligations generated by ordinary Rust operat
 Prioritize the following **proof engineering** instead of first changing `why3find.json` (the guide explicitly recommends keeping the configuration unchanged and improving robustness by adapting the code, such as by adding assertions):
 
 1. **Shrink the goals**: split a large conjunctive postcondition into multiple `#[ensures]`; split loop invariants by concept as well, so the Why3 IDE can pinpoint the specific failing point.
-2. **Add intermediate facts**: in the loop body or branches, use `proof_assert!` to write equalities that the solver needs but will not instantiate on its own. The tutorial writes `proof_assert! { sum@ + x@ == sum_seq(xs@[0.._produced.len() + 1]) };` in the `map_inv` closure, linking the current element to the logic sum function via iteration progress; in an ordinary `for` loop, use `produced`. If the assertion also fails, continue splitting it into smaller assertions.
-3. **Add lemmas**: write general facts about `Seq`/custom types as `#[logic]` lemmas (with `requires`/`ensures`); if necessary, give the lemma a function body that guides the proof. In the program, use `snapshot! { lemma(args) }` to introduce the postcondition. Writing a lemma without calling it does not make it known to the solver automatically.
-4. **Avoid making the solver do division**: rewrite `a / b == c` as an equivalent multiplication relation (when the required bounds can be proved); see `sum@ * 2 == produced.len() * (produced.len() + 1)` in the `sum_up_to` example.
-5. **Add guards and types to quantifiers**: `forall<i: Int> 0 <= i && i < s.len() ==> ...`; avoid unbounded universal assertions. If a quantifier inside a helper logic function fails to trigger, consider unfolding with `#[logic(open)]` or providing a dedicated lemma.
-6. **Reduce irrelevant context**: `#[logic(law)]` automatically loads laws; if a law is trivial or huge at a specific instance, check whether it causes the context to explode. The guide recommends disabling automatic loading on demand at implementation/instantiation time.
-7. **Check whether invariants are written in "the shape a loop invariant should have"**: a property that holds at the start of every iteration, not one that holds only at the end. Include the facts that must be preserved across iterations (old values, prefixes, the processed `produced`).
-8. **Tune search parameters only as a last resort**: `time`/`depth`/`tactics` in `why3find.json` can be used for experiments, but do not treat simply increasing the timeout as a fix; before submitting, ensure the proof passes reliably within a reasonable time. `--replay` only checks/reuses existing proofs and will not search for new proofs for you; do not misuse `--replay` when a proof fails.
+2. **Factor large functions into private helpers**: a multi-branch parser/validator with a large conjunctive postcondition can make `split_vc` preprocessing explode (no prover even starts within timeout, even with tiny `time`). Extract helpers such as `parse_high_resolution` / `parse_standard` with narrow `requires`/`ensures` (often the same helper-level predicate), and leave the public function as a small validator/dispatcher. This is generally more effective than tuning `why3find.json`.
+3. **Add intermediate facts**: in the loop body or branches, use `proof_assert!` to write equalities that the solver needs but will not instantiate on its own. The tutorial writes `proof_assert! { sum@ + x@ == sum_seq(xs@[0.._produced.len() + 1]) };` in the `map_inv` closure, linking the current element to the logic sum function via iteration progress; in an ordinary `for` loop, use `produced`. If the assertion also fails, continue splitting it into smaller assertions. In a parser, asserting derived slice indices (e.g. `index@ == temp_index(buffer@[0])`) and byte-presence facts after each branch often unlocks the final contract.
+4. **Add lemmas**: write general facts about `Seq`/custom types as `#[logic]` lemmas (with `requires`/`ensures`); if necessary, give the lemma a function body that guides the proof. In the program, use `snapshot! { lemma(args) }` to introduce the postcondition. Writing a lemma without calling it does not make it known to the solver automatically.
+5. **Avoid making the solver do division**: rewrite `a / b == c` as an equivalent multiplication relation (when the required bounds can be proved); see `sum@ * 2 == produced.len() * (produced.len() + 1)` in the `sum_up_to` example. For byte decoding, replacing bit shifts/ORs with helpers whose contracts expose exact arithmetic formulas (or vice versa) can also make the bridge between machine ops and logical formulas much easier; keep runtime behavior equivalent and note the rewrite.
+6. **Add guards and types to quantifiers**: `forall<i: Int> 0 <= i && i < s.len() ==> ...`; avoid unbounded universal assertions. If a quantifier inside a helper logic function fails to trigger, consider unfolding with `#[logic(open)]` / `#[logic(open(crate))]` or providing a dedicated lemma.
+7. **Reduce irrelevant context**: `#[logic(law)]` automatically loads laws; if a law is trivial or huge at a specific instance, check whether it causes the context to explode. The guide recommends disabling automatic loading on demand at implementation/instantiation time.
+8. **Check whether invariants are written in "the shape a loop invariant should have"**: a property that holds at the start of every iteration, not one that holds only at the end. Include the facts that must be preserved across iterations (old values, prefixes, the processed `produced`).
+9. **Tune search parameters only as a last resort**: `time`/`depth`/`tactics` in `why3find.json` can be used for experiments, but do not treat simply increasing the timeout as a fix; before submitting, ensure the proof passes reliably within a reasonable time. `--replay` only checks/reuses existing proofs and will not search for new proofs for you; do not misuse `--replay` when a proof fails.
 
 ### 3.7 Headless Environments and Tooling Issues
 
 - Without a GUI, do not rely on `-i` opening a window; use the failing goal name, source location, and `proof_assert!` to narrow it down by bisection. Use `--ide-always` only when a GUI is needed and available.
+- **Verify selective-proof coverage**: `cargo creusot --only=prove <PATTERN>` can match zero files and still report success (`No problems found.`). Check with `--dry-run-why3find` that the command lists actual `.coma` paths (for example prefer `config::*` over `config` when needed). Finish with a full `cargo creusot`.
 - After renaming/deleting a function, there may be dangling proof files under `verif/`; inspect them with `cargo creusot clean --dry-run` and delete them with `--force`.
 - `cargo creusot --only=prove` does not regenerate Coma and may be proving old code; after modifying Rust, run the full `cargo creusot` or run `--only=coma` first.
+- `.why3find/` is a generated proof cache; a clean run without it is the reproducible baseline for CI. `verif/`, `.why3find/`, and proof artifact directories should be ignored, while `why3find.json` is project configuration and should be tracked.
 
 ## 4. Solver-Friendly Rewrites
 
@@ -199,11 +214,25 @@ fn no_inv_in_logic(x: SumTo10) {}
 
 The same specification works on an ordinary program function, because a program function's precondition automatically includes the parameter's `Invariant`. If the logic reasoning genuinely needs it, first establish the fact at the boundary of a program function with the type invariant, or explicitly write the required property into the logic function's premise.
 
+### 5.5 Large Multi-Branch Parser and Public Specs
+
+A parser that validates a header then decodes several packet layouts can be hard to prove as one function: the giant postcondition combined with slicing/casts and many branches makes `split_vc` preprocessing very slow, and a failure gives little localization. The durable pattern is:
+
+1. Keep the public function small: validate buffer length/header/error branches, then dispatch to private helpers.
+2. Give each helper precise preconditions (length, header byte equality, non-empty/high-resolution/accel/gyro flags) and an `ensures` using the shared `parse_spec`/predicate.
+3. Keep private fields out of public contracts: define `#[logic]` accessors for them and use those in the shared predicate.
+4. Add `proof_assert!` for each decoded value, derived slice index, and header/presence relation; these become separate checkable facts and also serve as debugging markers.
+5. Add `#[constant(eval)]` on constants used by the spec, and `#[ensures]` on byte conversions such as `From<u8>` so callers can connect header/raw bytes.
+
+### 5.6 External Traits Without Contracts
+
+If a driver calls generic dependency traits such as `embedded-hal::{SpiBus, OutputPin, DelayNs}`, Creusot emits contractless-call warnings and gives calls an impossible precondition. Declare the used trait methods with `extern_spec!` (without pretending they verify hardware behavior), and replace contractless standard adapters such as `Result::map_err` with small verified match helpers. Report these exemplar specs as external assumptions; do not describe the driver as proving the actual SPI bus or pin behavior.
+
 ## 6. Soundness and Anti-Patterns
 
 - **Do not prove vacuously.** `#[requires(false)]`, unsatisfiable preconditions (for example requiring `n < 0` for an unsigned integer), and `#[ensures(true)]` all make the conclusion meaningless. Check that the precondition really has a model (run tests with at least a few inputs satisfying it).
 - **Do not silently weaken the specification.** Changing "the result equals `a + b`" to "the result is nonnegative" may make the proof pass, but it does not prove that the functionality the user wants is correct. If the implementation conflicts with the requirements, stop and explain the counterexample and trade-offs to the user.
-- **Do not use `#[trusted]` to hide failures.** `#[trusted]` functions generate no verification conditions and assume their contract holds; a `#[trusted] proof_assert!` becomes an axiom for subsequent code. Use it only when the user explicitly accepts that trust boundary (for example, an external unverified library or a cryptographic primitive not yet proved), and list each item in the report.
+- **Do not use `#[trusted]` to hide failures.** `#[trusted]` functions generate no verification conditions and assume their contract holds; a `#[trusted] proof_assert!` becomes an axiom for subsequent code. Use it only when the user explicitly accepts that trust boundary (for example, an external unverified library or a cryptographic primitive not yet proved), and list each item in the report. For third-party macro-generated code (such as `bitflags!`), isolate it in a dedicated trusted module and never include your own business logic there; floating-point conversion functions unsupported by Creusot (`IntToFloat`) may likewise be isolated and reported.
 - **Do not use `#[opaque]`/`dead` to evade properties that should be proved.** `opaque` is a legitimate abstraction tool (for example, hiding a large model as an axiomatized function), but hidden definitions/contracts likewise belong to the trust boundary, and you must be able to explain why that is reasonable.
 - **Do not write `ensures` as a simple copy of a loop invariant without checking whether it expresses functional correctness.** Invariants should help prove the postcondition, not replace it.
 - **Do not confuse partial correctness with total correctness.** Without `#[check(terminates)]`, you cannot tell the user "the program is proved to always terminate". `#[trusted(terminates)]` goes even further and skips termination checking.
@@ -213,7 +242,9 @@ The same specification works on an ordinary program function, because a program 
 ## 7. Checks Before Finishing
 
 - [ ] `cargo creusot --only=coma` succeeds (otherwise do not start interpreting proof failures).
-- [ ] The final full `cargo creusot` succeeds on all modified goals; record versions and commands.
+- [ ] The final full `cargo creusot` succeeds on all modified goals; record versions and commands. If any selective `--only=prove` pattern was used, confirm with `--dry-run-why3find` that it matched real files.
+- [ ] Ordinary builds/tests still pass without Creusot installed (`cargo test`, normal `cargo build`, and cross/no_std checks if applicable); no `#[logic]` helper import breaks non-Creusot compilation.
+- [ ] Public API changes made for verifier compatibility (e.g. `&dyn T` -> `R: T + ?Sized`) and new preconditions documenting previously unspecified invalid inputs are reported.
 - [ ] Every `requires` is a genuine requirement constraint, not a vacuous/overly strong condition added for the proof.
 - [ ] Every `ensures` can rule out incorrect implementations; `ensures(true)` is absent (unless it is only a temporary contract to make the stable version compile, and this has been explained).
 - [ ] Loop invariants cover entry, preservation, and exit alike; `produced` is used correctly in `for` loops.
