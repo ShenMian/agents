@@ -15,6 +15,10 @@ This file collects installation, CLI, erasure checks, and known limitations from
 - [9. Upgrading and Troubleshooting](#9-upgrading-and-troubleshooting)
 - [10. Reference Sources](#10-reference-sources)
 - [11. Rust Ecosystem Integration Pitfalls](#11-rust-ecosystem-integration-pitfalls)
+- [12. Mixed-Crate Compilation and `cfg(creusot)` Isolation](#12-mixed-crate-compilation-and-cfgcreusot-isolation)
+- [13. Standard Iterator Support and `IteratorSpec`](#13-standard-iterator-support-and-iteratorspec)
+- [14. Ghost Sequences and Prefix-Sum Witnesses](#14-ghost-sequences-and-prefix-sum-witnesses)
+- [15. CI Verification Workflow Template](#15-ci-verification-workflow-template)
 
 ## 1. Determining Versions and Differences
 
@@ -326,3 +330,159 @@ Experiences from verifying a `no_std` embedded-hal driver with bitflags, custom 
   These declarations only establish that calls are panic-free/opaque; they do **not** prove device behavior, timing, or register contents—report them as external assumptions.
 - Common methods such as `Result::map_err` may also be contractless in Creusot. For proofable driver control flow, replace them with small generic match helpers (e.g. `fn spi_result<T, E>(out: Result<T, E>) -> Result<T, Error>`) or give explicit extern specs.
 - When a verified helper reads a field that an external `&mut self` call could mutate, add explicit postconditions/frame contracts (e.g. `ensures((^self).bank == self.bank)`) rather than assuming the call preserved unrelated fields.
+
+## 12. Mixed-Crate Compilation and `cfg(creusot)` Isolation
+
+Creusot compiles the selected package as a whole and translates **all** local functions, including functions with no `requires`/`ensures`. They still generate verification conditions for panics, out-of-bounds indexing, arithmetic overflow, type invariants, and contractless external calls. Unsupported syntax anywhere in the crate can block verification, so adopting Creusot in an existing crate usually needs a deliberately isolated verification subset.
+
+### Gating unverified code while keeping normal builds intact
+
+- Keep ordinary builds complete: put `#[cfg(not(creusot))]` on modules/functions/imports that are outside the verified subset or use unsupported constructs, and gate their public re-exports in `lib.rs` the same way.
+- Keep `mod infer;` and the verified files compiled under both configurations; gate only unverified helper functions/submodules inside them. Keep `Cargo.lock` and public normal-build APIs unchanged.
+- Do not delete normal-build functionality for Creusot: contracts are erased by `creusot-std` dummy proc-macros in ordinary builds, while `cfg(not(creusot))` restores the full implementation.
+- Logic functions and their imports disappear in ordinary builds. Add `#[allow(unused_imports)]` to imports used only in erased specs/logic (or `#[cfg(creusot)]` for items needed only in Creusot mode).
+- `use creusot_std::prelude::*;` in a module with existing standard `#[derive(PartialEq)]` can create derive-macro ambiguity under Creusot; prefer selective imports (`ensures`, `invariant`, `logic`, `pearlite`, `requires`, `View`, `DeepModel`, `ghost`, `snapshot`, `variant`, ...) and only `#[cfg(creusot)] use creusot_std::std::cmp::{Eq, PartialEq};` where desired.
+- Crates with `#![deny(missing_docs)]`/`missing_docs` lints: `DeepModel` derive generates public helper types; use `#![cfg_attr(creusot, allow(missing_docs, dead_code))]` scoped to Creusot rather than relaxing normal builds.
+
+### Derives and third-party attributes that break Creusot compilation
+
+- **serde**: generated `Deserialize` code can contain `dyn serde::de::Expected`, which Creusot rejects (`forbidden dyn type`). Gate the derive and every helper attribute on fields:
+  ```rust
+  #[derive(Debug, Clone)]
+  #[cfg_attr(not(creusot), derive(Serialize, Deserialize))]
+  #[cfg_attr(not(creusot), serde(rename_all = "snake_case"))]
+  pub struct Tile {
+      #[cfg_attr(not(creusot), serde(default))]
+      pub peak: Option<f32>,
+  }
+  ```
+  If only the derive is gated but `#[serde(default)]` remains, normal attribute resolution fails under Creusot (`unknown attribute serde`) or vice versa; gate both sides.
+- **thiserror**: `#[derive(Debug, thiserror::Error)]` expands formatting code that can fail proof (`vc_fmt_Error`, contractless `as_display`). Use:
+  ```rust
+  #[cfg_attr(not(creusot), derive(Debug, thiserror::Error))]
+  pub enum Error {
+      #[cfg_attr(not(creusot), error("empty board"))]
+      EmptyBoard,
+  }
+  ```
+  Ordinary builds keep exact error messages; Creusot only needs the enum variants.
+- **`Debug` / `Hash`**: built-in derives call contractless formatting/hashing methods and typically fail (`vc_fmt_*`, `vc_hash_*`). Add `#[cfg_attr(not(creusot), derive(Debug, Hash, Serialize, Deserialize))]` on verified-subset types rather than adding `#[trusted]` for non-essential display/hash code.
+- **`PartialEq` on float-containing types**: `f32` has no `DeepModel` in `creusot-std`; a faithful one is impossible because logic equality is reflexive while IEEE `NaN != NaN` (and `-0.0 == 0.0`). For structs with `f32` fields, conditionally omit `PartialEq` under Creusot (`#[cfg_attr(not(creusot), derive(PartialEq))]`) and use a private field-wise `same(...)` helper in internal code instead of inventing a bogus `DeepModel`. Public normal-build equality is preserved.
+- **`PartialEq` on integer/bool types**: derive `DeepModel` as well (`creusot_std::model::DeepModel`), and under Creusot let standard derives resolve to Creusot's derive macros (e.g. `#[cfg(creusot)] use creusot_std::std::cmp::{Eq, PartialEq};`), otherwise `eq__refines` may fail even for simple enums.
+
+### Unsupported constructs that trigger compile-time errors
+
+- `Unsupported pointer cast ... (IntToFloat)` from `u32 as f32`/`i32 as f32`: Creusot 0.16 cannot translate integer-to-float casts. Gate the float-dependent functions/modules (`cfg(not(creusot))`) and verify the integer/bit layer separately; do not rewrite production float semantics for the verifier.
+- `E0277 ... IteratorSpec is not satisfied`: see §13.
+- `E0658 attributes on expressions are experimental` in ordinary builds: a function containing loop `#[invariant]`/`#[variant]` has no function-level contract, so the dummy proc-macro never strips loop attributes. Give it a genuine contract, or at minimum `#[ensures(true)]` as a compile escape hatch—report that function as unproven behavior (panic/loop safety only).
+- `forbidden dyn type`: besides serde, trait objects outside Creusot's whitelist fail; see §11 for genericizing `&dyn Trait`.
+- `vc_fmt_*`/`vc_hash_*` failures from built-in derives: gate the derive, don't mark business functions trusted just because `Debug` failed.
+
+### Floating-point semantics and proof scope
+
+- Floating-point conversions, `is_finite`/`round`-based grid fitting, image features, heuristic scoring, and serde/soukoban/image-crate behavior belong outside the verified claims. Treat structural proofs (bounds, shapes, indices, integer invariants) as separate from visual/numerical correctness.
+- `f32` comparison in contracts uses Creusot's float logic (`Float32.lt`/`le`); do not claim "max score" if NaN may occur. A NaN-tolerant property such as "no allowed option has strictly greater score under `>`" can be proved if it matches the implementation, but report that it is not numeric optimality.
+- If a proof is strengthened by adding defensive runtime guards (e.g. bounds checks before casts, validation helper returning `None` for malformed backpointers), report the runtime/behavior change explicitly and verify normal tests/performance remain unaffected.
+
+## 13. Standard Iterator Support and `IteratorSpec`
+
+Creusot's extern specifications require iterator adapters to implement `IteratorSpec`. This is enforced during Rust type-checking of the whole crate, so a `.collect()`/iterator chain on an unsupported adapter fails even in a function without contracts.
+
+- **Adapters with specs in `creusot-std` 0.16** include common primitives: slice `Iter`/`IterMut`, `Vec::IntoIter`, `Range`/`RangeInclusive`, array `IntoIter`, `Map`, `Filter`, `FilterMap`, `Enumerate`, `Skip`, `Take`, `Rev`, `Zip`, `Chain`, `Copied`, `Cloned`, `Fuse`, `Empty`, `Once`, `Repeat`.
+- **Commonly missing/unsupported** in practical code: `SkipWhile`/`TakeWhile`, `FlatMap`, `Flatten`, `.any()`, `.all()`, `.position()`, `.fold()`, `.sum()`, `.max_by()`, and iterator combinations that lack `DoubleEndedIteratorSpec` (e.g. `Enumerate<SliceIter>.rev()` in 0.16). String `.lines()`/`.chars()` chains may also surface missing specs when combined.
+- **Error shape**: `E0277: the trait bound SkipWhile<...>: IteratorSpec is not satisfied` even though the same code compiles normally. This is not fixed by adding contracts or `#[trusted]`.
+- **Migration strategy**:
+  1. For verified algorithms, rewrite hot iterator chains into explicit index `while` loops (easier loop invariants, no adapter bounds, often better for proofs and unchanged runtime behavior).
+  2. For unverified modules/functions, gate them with `#[cfg(not(creusot))]`; do not rewrite the entire image-processing pipeline just to satisfy Creusot.
+  3. For a small utility used in verified code (e.g. `neighbours`), inline the neighbor checks into the loop or use fixed arrays/indices instead of `impl Iterator` adapters like `.flatten()`.
+- `for` loops over slice/Vec iterators do work, but for proof-heavy functions explicit index `while` loops avoid `produced`/iterator specification overhead and are easier to combine with quantifier invariants. When nested loops mutate elements, repeat needed outer length/shape facts in the inner loop's invariants (outer invariants are not automatically preserved across an inner loop that mutates the same structure).
+
+## 14. Ghost Sequences and Prefix-Sum Witnesses
+
+Ghost sequences are useful for proving aggregate properties (prefix sums, counts, validation) without recursive logic functions.
+
+```rust
+let mut prefix: Ghost<Seq<i64>> = Seq::new();
+ghost! {
+    prefix.push_back(0);
+    // later, inside a loop, push a runtime i64 value:
+    // prefix.push_back(diff);
+};
+proof_assert!(prefix@[prefix@.len() - 1] == diff@);
+```
+
+Practical rules:
+
+- `Seq::new()` returns `Ghost<Seq<T>>`; call `push_front`/`push_back`/`pop_front`/`len` inside `ghost!` via auto-deref. These methods are `#[check(ghost)]` and erased in ordinary builds.
+- Logic-only constructors such as `Seq::singleton(x)` and `Seq::create(...)` cannot be called in ordinary or `ghost!` program code (`called logic function ... in program context`). Build ghost sequences from `Seq::new()` and ghost methods, or use logic constructors only inside specs/logic.
+- `@` is not accepted inside ordinary `ghost!` expressions (e.g. `prefix.push_front(balance@)` fails with `expected ','`). Pass the ordinary runtime value (`prefix.push_front(balance)`) where the ghost sequence element type is `i64`; in contracts, `prefix@` on `Ghost<Seq<i64>>` yields `Seq<Int>` automatically through `View`.
+- `Ghost<T>` must be read in contracts via `g@` (its logical view) / `prefix@`; ghost values are zero-sized in normal builds. `Ghost<Seq<i64>>` avoids needing to construct logic-only `Int` values in program code.
+- Prefix-sum witness pattern:
+  1. Build a `Ghost<Seq<i64>>` of partial sums in a ghost/Wrapper validation loop (or during reconstruction);
+  2. Maintain scalar loop invariants tying the running `i64` sum, the ghost sequence's length/indices, and the logical predicate (for example `prefix_sums(options, chosen, prefix@)`), rather than a recursive `sum` function;
+  3. At function exit, assert the witness predicate and the endpoint condition (`prefix[len] == target`), then let an existential `ensures exists<prefix: Seq<Int>> ...` be discharged from that concrete ghost witness.
+- Avoid pushing large quantifier-laden predicates into the invariants of a large DP/reconstruction loop. Isolate validation in a separate helper (`solution_valid`) with narrow preconditions and a one-way implication postcondition (`result ==> predicate`), and call it from the public wrapper; heavy invariants then live only in the small helper's proof context.
+
+## 15. CI Verification Workflow Template
+
+Keep formal verification as a separate Linux workflow/job from ordinary build/test/image-regression jobs. A minimal GitHub Actions recipe for Creusot `v0.16.0`:
+
+```yaml
+name: Creusot
+on:
+  push: { branches: [main] }
+  pull_request:
+  workflow_dispatch:
+permissions: { contents: read }
+concurrency:
+  group: creusot-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+        with: { persist-credentials: false }
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends             opam libzmq3-dev libgmp-dev pkg-config curl git
+      - name: Clone Creusot v0.16.0
+        run: git clone --depth 1 --branch v0.16.0 https://github.com/creusot-rs/creusot.git "$RUNNER_TEMP/creusot"
+      - name: Install Creusot toolchain
+        working-directory: ${{ runner.temp }}/creusot
+        run: rustup toolchain install --default
+      - name: Restore Creusot cache
+        id: cache-creusot
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.opam
+            ~/.local/share/creusot
+            ~/.cargo/bin/cargo-creusot
+            ~/.config/creusot
+          key: creusot-v0.16.0-${{ runner.os }}
+      - name: Install Creusot and provers
+        if: steps.cache-creusot.outputs.cache-hit != 'true'
+        working-directory: ${{ runner.temp }}/creusot
+        env: { CARGO_INCREMENTAL: "0" }
+        run: |
+          opam init --bare --disable-sandboxing --no-setup --yes
+          ./INSTALL
+      - name: Add Creusot tools to PATH
+        run: echo "$HOME/.local/share/creusot/bin" >> "$GITHUB_PATH"
+      - name: Run Creusot verification
+        env: { CARGO_INCREMENTAL: "0" }
+        run: |
+          cargo creusot version
+          cargo creusot --no-cache -j 2 -p <core-package> -- --locked
+```
+
+Notes:
+
+- `rustup toolchain install --default` in the Creusot checkout installs the exact nightly from its `rust-toolchain` file (v0.16.0 uses `nightly-2026-10-26`); `./INSTALL` builds `cargo-creusot`, `creusot-rustc`, the prelude, Why3/Why3find and provers under `$HOME/.local/share/creusot`.
+- Cache `~/.local/share/creusot` plus `~/.opam`; on a cache hit, the `Install Creusot and provers` step is skipped and the PATH step makes the cached tools visible. The `cargo-creusot` binary lives in `~/.cargo/bin` (already on GitHub runners).
+- Use `--no-cache` in CI for a fresh proof, low `-j` (`2` or `4`) to avoid prover CPU-contention timeouts, and `-- --locked` to ensure the committed `Cargo.lock` is used.
+- Keep `why3find.json` tracked; ignore generated `verif/`, `.why3find/`, and `why3find.proofs/` in the repository.
+- If a normal Windows/macOS job builds the same workspace, it must not require Creusot: `creusot-std` dummy macros erase contracts/logic functions, and `cfg(not(creusot))` must keep the full implementation compilable and tested there.

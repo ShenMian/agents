@@ -159,6 +159,28 @@ proof_assert!(g@ == 100);
 - `g` is `Ghost<i32>`, zero-sized at runtime; modifications inside `ghost!` are only used for the proof; `g@` yields its logical value.
 - A `ghost!` block cannot call non-ghost functions (for example, `Vec::push` allocates memory and cannot be called). When you need mutable proof data, use `Ghost<Seq<_>>`/`Ghost<FMap<_, _>>`/`Ghost<FSet<_>>`: `Seq::new()` etc. return `Ghost`, and inside `ghost!` you call ghost methods such as `push_back` through auto-deref (some guide/tutorial pages write `push_ghost` etc.; see [Language and Contracts §7](language-and-contracts.md#7-snapshot-and-ghost)); write `Int` literals as `42int`.
 
+#### Ghost sequences with runtime `i64` values and prefix-sum witnesses
+
+For an aggregate over symbolic-length data, use a `ghost!` sequence rather than a recursive logic sum:
+
+```rust
+let mut prefix: Ghost<Seq<i64>> = Seq::new();
+ghost! {
+    prefix.push_back(0);          // initial prefix[0]
+    // inside loop after updating a runtime i64 accumulator `diff`:
+    // prefix.push_back(diff);
+};
+proof_assert!(prefix@.len() == i@ + 1);
+proof_assert!(prefix@[i@] == diff@);
+```
+
+Practical details from real proofs:
+
+- Do **not** write `prefix.push_front(balance@)` or pass `@`-view expressions inside `ghost!`: `ghost!` parses ordinary Rust expressions, so `@` there is a syntax error. Keep the ghost element type `i64`, pass the ordinary `Copy` runtime value (`balance`/`diff`), and use `prefix@` only in contracts/specs; `Ghost<Seq<i64>>`'s view is automatically `Seq<Int>` (elements converted through `View`).
+- Do **not** call logic-only constructors (`Seq::singleton`, `Seq::create`) in ordinary or `ghost!` code (`called logic function ... in program context`). Start with `Seq::new()` and use `push_front`/`push_back`.
+- Maintain loop invariants over the ghost sequence (length, endpoint value, bounded `forall` relating consecutive entries) rather than a recursive sum function. At the end, assert the non-recursive witness predicate and then the existential `ensures exists<prefix: Seq<Int>> ...` follows from the concrete ghost sequence.
+- If these invariants are heavy, keep them out of large algorithm loops: put them in a dedicated checker helper (`solution_valid`) with a small context and a one-way `ensures result ==> witness_predicate(...)`; see §6.8.
+
 ### 4.2 Raw Pointer Writes
 
 ```rust
@@ -314,6 +336,114 @@ fn extract(value: u8, offset: u8, length: u8) -> u8 { /* ... */ }
 - Put macro-generated implementation code (for example all `bitflags!` types) in a dedicated trusted module re-exported by the parent; never place handwritten business logic there.
 - Under `cfg(creusot)`, standard `PartialEq`/`Eq` derives require `DeepModel`; use Creusot derive macros for your own types and avoid glob-importing `creusot_std::prelude::*` where third-party macros expand.
 - `Debug` and `Hash` standard derives usually fail due contractless core formatting/hashing methods; manual `#[trusted]` impls are acceptable only as a documented out-of-scope boundary. Floating-point conversion methods (`IntToFloat` unsupported) likewise belong in a reported trusted boundary.
+
+### 6.6 Specification for Standard-Library Methods (`extern_spec!`)
+
+When verified code calls a standard method for which `creusot-std` has no contract (for example `String::push`/`push_str`/`with_capacity`), Creusot treats it as a contractless external call with an impossible precondition. Add an explicit `extern_spec!` in a small module (all erased in ordinary builds):
+
+```rust
+#[allow(unused_imports)]
+use creusot_std::prelude::{View, ensures, extern_spec};
+
+extern_spec! {
+    impl String {
+        #[ensures(result@ == Seq::empty())]
+        fn new() -> String;
+
+        #[ensures(result@ == Seq::empty())]
+        fn with_capacity(capacity: usize) -> String;
+
+        #[ensures((^self)@ == self@.snoc(c))]
+        fn push(&mut self, c: char);
+
+        #[ensures((^self)@ == self@.concat(s@))]
+        fn push_str(&mut self, s: &str);
+    }
+}
+```
+
+- Use `#[ensures((^self)@ == ...)]` for `&mut self` methods; `String`'s view is `Seq<char>` (see [Language and Contracts §6](language-and-contracts.md#6-view-deepmodel-and-logical-containers)).
+- These specifications are **trust assumptions about the standard library**, analogous to upstream `creusot-std` specs; list them in the trust-boundary report. They prove only what the spec states (e.g. output sequence, not memory allocation behavior).
+- Under normal builds the `extern_spec!` macro expands to nothing; imports may need `#[allow(unused_imports)]` or `#[cfg(creusot)]`.
+- Similar small specs are useful for formatting-free string/collection operations; avoid adding specs for behavior you cannot state faithfully (e.g. formatting methods with trait objects).
+
+### 6.7 Mixed-Crate `cfg` Isolation Patterns
+
+For existing crates with unverified image/IO/serde code, keep normal builds complete and isolate only the verification subset:
+
+```rust
+#[cfg(not(creusot))]
+mod detect;                 // unsupported iterators/floats excluded from Creusot build
+mod geometry;               // integer/verified subset compiled in both modes
+
+#[cfg(not(creusot))]
+pub use recognize::{RecognitionResult, RecognizeOptions, recognize};
+```
+
+Inside shared files:
+
+```rust
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(creusot), derive(Serialize, Deserialize))]
+#[cfg_attr(not(creusot), serde(rename_all = "snake_case"))]
+pub enum Cell { /* ... */ }
+
+// float-containing public type: keep normal PartialEq, omit under Creusot
+#[derive(Debug, Clone, Copy)]
+#[cfg_attr(not(creusot), derive(PartialEq))]
+pub struct Grid { pub cell_width: f32, /* ... */ }
+
+impl Grid {
+    // private helper used by both builds instead of relying on PartialEq in Creusot
+    pub(crate) fn same(self, other: Self) -> bool {
+        self.cell_width == other.cell_width /* && other fields ... */
+    }
+}
+```
+
+- Gate both the derive and every helper attribute on fields/variants (`serde(...)`, `error(...)`), otherwise the attribute remains unknown under Creusot or normal builds lose serialization behavior.
+- Do not derive `Debug`/`Hash` in the Creusot-only path if they fail due contractless formatting/hashing; gate them under `not(creusot)` and keep normal behavior unchanged.
+- Gate imports used only by erased logic/specs, or use `#[allow(unused_imports)]`; use `#[cfg(creusot)]` for Creusot derive macro imports (`creusot_std::std::cmp::{Eq, PartialEq}`) where needed.
+- If a type with `f32` fields needs equality inside verified code, use a field-wise helper (see `Grid::same`) rather than inventing `DeepModel`.
+
+### 6.8 Wrapper + Validator Split for Heavy Postconditions
+
+When a function's final specification needs an aggregate property over a large result (e.g. "sum of chosen option differences balances goals and boxes, with at least one box"):
+
+```rust
+// Main algorithm: structural invariants only (bounds, lengths, per-item membership)
+fn solve_valid(options: &[ClusterOptions], player_on_goal: bool, forced: Option<...>)
+    -> Option<(f32, Vec<ClassChoice>)> {
+    // ... DP / reconstruction with minimal invariants ...
+    Some((score, chosen))
+}
+
+// Small checker: heavy aggregate proof in its own small context
+#[ensures(result ==> exists<prefix: Seq<Int>>
+    prefix_sums(options@, chosen@, prefix)
+    && prefix[options@.len()] == target
+    && has_box(options@, chosen@))]
+fn solution_valid(options: &[ClusterOptions], chosen: &[ClassChoice], player_on_goal: bool) -> bool {
+    // scan at most 4 options per group, accumulate prefix witness in Ghost<Seq<i64>>
+    // return false on malformed choice / imbalance / no box
+}
+
+pub(super) fn solve(...) -> Option<(f32, Vec<ClassChoice>)> {
+    if !require_valid { return visual_best(options, forced); }
+    let candidate = solve_valid(options, player_on_goal, forced);
+    match candidate {
+        Some((score, chosen)) => {
+            if !solution_valid(options, &chosen, player_on_goal) { return None; }
+            Some((score, chosen))
+        }
+        None => None,
+    }
+}
+```
+
+- The wrapper is trivial and gets the aggregate postcondition directly from the checker's contract; the algorithm helper only proves structural properties.
+- This is an alternative to putting recursive/quantifier-heavy sums in the algorithm's loop invariants, which can make all its goals time out; see [Proof debugging §3.8](proof-debugging.md#38-recursive-logic-or-quantifier-heavy-context-causes-global-timeouts).
+- Be honest: the checker adds real runtime work (small O(groups) scan) and may convert formerly malformed-internal-data behavior into `None`; test normal behavior/performance and report the change. Do not use a checker to hide a weak algorithm spec or skip validating the checker itself.
 
 ## 7. More Upstream Examples
 
